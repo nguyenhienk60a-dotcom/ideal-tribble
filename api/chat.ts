@@ -13,6 +13,50 @@ interface IncomingMessage {
   text: string;
 }
 
+let cachedModel: string | null = null;
+
+async function getWorkingModels(apiKey: string): Promise<string[]> {
+  try {
+    const r = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    );
+    if (!r.ok) return ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+    const data = (await r.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const excluded =
+      /(tts|image|audio|embedding|veo|imagen|robotics|computer|aqa|gemma|live|native|2\.0-flash|1\.5|1\.0)/i;
+    const valid = (data.models ?? [])
+      .filter(
+        (m) =>
+          typeof m.name === 'string' &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          /gemini/i.test(m.name) &&
+          !excluded.test(m.name)
+      )
+      .map((m) => m.name!.replace(/^models\//, ''));
+
+    valid.sort((a, b) => {
+      const score = (n: string) => {
+        let s = 0;
+        if (/flash/i.test(n)) s += 100;
+        if (/lite/i.test(n)) s -= 10;
+        if (/preview/i.test(n)) s -= 5;
+        if (/latest/i.test(n)) s += 20;
+        const ver = n.match(/gemini-(\d+(?:\.\d+)?)/i);
+        if (ver) s += parseFloat(ver[1]) * 10;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+
+    return valid.length > 0 ? valid.slice(0, 5) : ['gemini-2.5-flash'];
+  } catch {
+    return ['gemini-2.5-flash'];
+  }
+}
+
 export default async function handler(req: any, res: any) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -62,32 +106,53 @@ export default async function handler(req: any, res: any) {
       parts: [{ text: m.text }],
     }));
 
-    let response;
-    try {
-      response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+    const tryModel = async (model: string) => {
+      const response = await ai.models.generateContent({
+        model,
         contents,
         config: { systemInstruction: SYSTEM_INSTRUCTION },
       });
-    } catch {
-      response = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents,
-        config: { systemInstruction: SYSTEM_INSTRUCTION },
-      });
+      return response.text?.trim() || '';
+    };
+
+    let replyText = '';
+    const errors: string[] = [];
+
+    if (cachedModel) {
+      try {
+        replyText = await tryModel(cachedModel);
+      } catch (err) {
+        errors.push(`${cachedModel}: ${(err as { message?: string })?.message ?? err}`);
+        cachedModel = null;
+      }
     }
 
-    const replyText = response.text?.trim();
     if (!replyText) {
+      const models = await getWorkingModels(apiKey);
+      for (const model of models) {
+        try {
+          replyText = await tryModel(model);
+          if (replyText) {
+            cachedModel = model;
+            break;
+          }
+        } catch (err) {
+          errors.push(`${model}: ${(err as { message?: string })?.message ?? err}`);
+        }
+      }
+    }
+
+    if (!replyText) {
+      const detail = errors[0] ? ` (${errors[0].slice(0, 160)})` : '';
       return res.status(502).json({
-        error: 'Bạn Đồng Hành chưa kịp phản hồi. Bạn thử gửi lại giúp mình nhé.',
+        error: `Bạn Đồng Hành chưa kịp phản hồi${detail}`,
       });
     }
 
     return res.status(200).json({ reply: replyText });
   } catch (error) {
     const errObj = error as { message?: string };
-    const detail = errObj?.message ? ` (${errObj.message.slice(0, 120)})` : '';
+    const detail = errObj?.message ? ` (${errObj.message.slice(0, 140)})` : '';
     return res.status(500).json({
       error: `Chưa kết nối được AI${detail}`,
     });
