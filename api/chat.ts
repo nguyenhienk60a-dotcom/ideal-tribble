@@ -1,5 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
-
 const SYSTEM_INSTRUCTION = `Bạn là "Bạn Đồng Hành", trợ lý AI ấm áp, tinh tế dành cho học sinh THCS (đặc biệt là học sinh lớp 9 đang áp lực ôn thi vào 10).
 Hãy luôn tuân thủ các nguyên tắc sau:
 - Xưng "mình" và gọi học sinh là "bạn", giọng điệu gần gũi, nhẹ nhàng, không phán xét.
@@ -15,18 +13,31 @@ interface IncomingMessage {
 
 let cachedModel: string | null = null;
 
-async function getWorkingModels(apiKey: string): Promise<string[]> {
+async function fetchWithTimeout(url: string, options: any, ms: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
   try {
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pickFastModels(apiKey: string): Promise<string[]> {
+  try {
+    const r = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { method: 'GET' },
+      5000
     );
-    if (!r.ok) return ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+    if (!r.ok) return ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
     const data = (await r.json()) as {
       models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
     };
     const excluded =
-      /(tts|image|audio|embedding|veo|imagen|robotics|computer|aqa|gemma|live|native|2\.0-flash|1\.5|1\.0)/i;
-    const valid = (data.models ?? [])
+      /(tts|image|audio|embedding|veo|imagen|robotics|computer|aqa|gemma|live|native|pro|research|thinking|2\.0-flash|1\.5|1\.0)/i;
+
+    const allValid = (data.models ?? [])
       .filter(
         (m) =>
           typeof m.name === 'string' &&
@@ -37,13 +48,14 @@ async function getWorkingModels(apiKey: string): Promise<string[]> {
       )
       .map((m) => m.name!.replace(/^models\//, ''));
 
-    valid.sort((a, b) => {
+    const flashOnly = allValid.filter((n) => /flash/i.test(n));
+    const list = flashOnly.length > 0 ? flashOnly : allValid;
+
+    list.sort((a, b) => {
       const score = (n: string) => {
         let s = 0;
-        if (/flash/i.test(n)) s += 100;
-        if (/lite/i.test(n)) s -= 10;
-        if (/preview/i.test(n)) s -= 5;
-        if (/latest/i.test(n)) s += 20;
+        if (/lite/i.test(n)) s += 30;
+        if (/preview|exp/i.test(n)) s -= 20;
         const ver = n.match(/gemini-(\d+(?:\.\d+)?)/i);
         if (ver) s += parseFloat(ver[1]) * 10;
         return s;
@@ -51,10 +63,51 @@ async function getWorkingModels(apiKey: string): Promise<string[]> {
       return score(b) - score(a);
     });
 
-    return valid.length > 0 ? valid.slice(0, 5) : ['gemini-2.5-flash'];
+    return list.length > 0 ? list.slice(0, 2) : ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
   } catch {
-    return ['gemini-2.5-flash'];
+    return ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
   }
+}
+
+async function callGemini(
+  apiKey: string,
+  model: string,
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>
+): Promise<string> {
+  const generationConfig: Record<string, any> = {
+    temperature: 0.7,
+    maxOutputTokens: 400,
+  };
+  if (/^gemini-2\.5-flash/i.test(model)) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
+  const r = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+        contents,
+        generationConfig,
+      }),
+    },
+    10000
+  );
+
+  const data = (await r.json().catch(() => ({}))) as any;
+  if (!r.ok) {
+    throw new Error(data?.error?.message || `HTTP ${r.status}`);
+  }
+
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((p: any) => !p.thought && typeof p.text === 'string')
+    .map((p: any) => p.text)
+    .join('')
+    .trim();
 }
 
 export default async function handler(req: any, res: any) {
@@ -100,27 +153,17 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    const ai = new GoogleGenAI({ apiKey });
     const contents = sanitized.map((m) => ({
       role: m.role,
       parts: [{ text: m.text }],
     }));
-
-    const tryModel = async (model: string) => {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config: { systemInstruction: SYSTEM_INSTRUCTION },
-      });
-      return response.text?.trim() || '';
-    };
 
     let replyText = '';
     const errors: string[] = [];
 
     if (cachedModel) {
       try {
-        replyText = await tryModel(cachedModel);
+        replyText = await callGemini(apiKey, cachedModel, contents);
       } catch (err) {
         errors.push(`${cachedModel}: ${(err as { message?: string })?.message ?? err}`);
         cachedModel = null;
@@ -128,10 +171,10 @@ export default async function handler(req: any, res: any) {
     }
 
     if (!replyText) {
-      const models = await getWorkingModels(apiKey);
+      const models = await pickFastModels(apiKey);
       for (const model of models) {
         try {
-          replyText = await tryModel(model);
+          replyText = await callGemini(apiKey, model, contents);
           if (replyText) {
             cachedModel = model;
             break;
@@ -143,7 +186,7 @@ export default async function handler(req: any, res: any) {
     }
 
     if (!replyText) {
-      const detail = errors[0] ? ` (${errors[0].slice(0, 160)})` : '';
+      const detail = errors[0] ? ` (${errors[0].slice(0, 140)})` : '';
       return res.status(502).json({
         error: `Bạn Đồng Hành chưa kịp phản hồi${detail}`,
       });
