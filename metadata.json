@@ -1,0 +1,6 @@
+{
+  "name": "Bạn đồng hành",
+  "description": "Ứng dụng hỗ trợ sức khỏe tinh thần an toàn, ấm áp và bảo mật dành riêng cho học sinh THCS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
