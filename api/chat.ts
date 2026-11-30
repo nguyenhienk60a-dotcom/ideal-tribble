@@ -19,7 +19,7 @@ export default async function handler(req: any, res: any) {
   }
 
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       return res.status(503).json({
         error: 'Chưa cấu hình GEMINI_API_KEY trên Vercel.',
@@ -62,13 +62,20 @@ export default async function handler(req: any, res: any) {
       parts: [{ text: m.text }],
     }));
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-      },
-    });
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents,
+        config: { systemInstruction: SYSTEM_INSTRUCTION },
+      });
+    } catch {
+      response = await ai.models.generateContent({
+        model: 'gemini-2.0-flash',
+        contents,
+        config: { systemInstruction: SYSTEM_INSTRUCTION },
+      });
+    }
 
     const replyText = response.text?.trim();
     if (!replyText) {
@@ -79,17 +86,10 @@ export default async function handler(req: any, res: any) {
 
     return res.status(200).json({ reply: replyText });
   } catch (error) {
-    const errObj = error as { message?: string; status?: number };
-    console.error('Gemini API error:', errObj?.message ?? error);
-
-    if (errObj?.status === 429) {
-      return res.status(429).json({
-        error: 'Hiện có nhiều bạn đang trò chuyện cùng lúc. Bạn đợi một lát rồi gửi lại nhé.',
-      });
-    }
-
+    const errObj = error as { message?: string };
+    const detail = errObj?.message ? ` (${errObj.message.slice(0, 120)})` : '';
     return res.status(500).json({
-      error: 'Có chút trục trặc kết nối tạm thời. Bạn thử gửi lại tin nhắn sau vài giây nhé.',
+      error: `Chưa kết nối được AI${detail}`,
     });
   }
 }
